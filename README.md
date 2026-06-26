@@ -1,0 +1,116 @@
+# AI Agent Resource Hog Watcher
+
+Stop macOS OOM crashes from taking down your agent work by sacrificing expendable GUI apps first.
+
+This is a small macOS LaunchAgent for machines running Codex, OpenClaw, Claude Code, local agents, or other long-running AI work. It watches memory pressure trends and terminates only explicitly configured GUI app bundles when pressure gets dangerous.
+
+It is not a generic "kill the biggest process" script. It fails closed: if it cannot prove a PID belongs inside a configured app bundle, it skips that PID.
+
+## Why
+
+macOS already compresses memory and swaps. What macOS does not know is your policy:
+
+- browser tabs are expendable
+- AI agent sessions are not
+- terminal shells, SSH, OpenClaw, Codex, Python/Node workers, and launchd services should be protected
+
+This watcher adds that policy layer.
+
+## Default Targets
+
+| Tier | Apps |
+| --- | --- |
+| 1 | Google Chrome, Brave Browser, Safari |
+| 2 | Discord, Lovable, evaOS Workbench |
+| 3 | Telegram, Messages |
+
+Tier 3 is delayed until repeated critical samples because messaging apps can be operational lifelines.
+
+## Trigger Model
+
+Primary signals:
+
+- `vm.memory_pressure`
+- `vm_stat` pageout rate
+- `vm_stat` swapout rate
+- compressor churn and free-page percentage as supporting context
+
+Low free memory alone is not a primary trigger. On macOS, low free memory can be normal.
+
+## Safety Model
+
+The watcher:
+
+- resolves PID executable paths with `proc_pidpath`
+- ascends to the outermost `.app` bundle
+- reads `Contents/Info.plist`
+- requires exact `CFBundleIdentifier` match
+- revalidates the PID before hard kill
+- skips protected paths such as `.openclaw`, Codex, Terminal, iTerm, VS Code, Claude, and ChatGPT
+- avoids substring matching, `pkill`, and `killall`
+
+## Verify
+
+```bash
+./agent-resource-hog-watcher.py --self-test
+./agent-resource-hog-watcher.py --inventory
+./agent-resource-hog-watcher.py --print-plist | plutil -lint -
+./agent-resource-hog-watcher.py --dry-run --force-severity warning --interval 0.1
+```
+
+The forced trigger is for proof. Use it with `--dry-run` unless you intentionally want to test live termination.
+
+## Install
+
+```bash
+./install.sh plist
+./install.sh install --yes
+./install.sh status
+```
+
+The generated LaunchAgent runs armed:
+
+```text
+~/Library/LaunchAgents/ai.100yen.resource-hog-watcher.plist
+```
+
+The installer copies the runtime script into:
+
+```text
+~/.agent-resource-hog-watcher/bin/agent-resource-hog-watcher.py
+```
+
+That avoids launchd permission surprises from removable volumes, symlinked repo folders, or deleted checkouts.
+
+Logs and status:
+
+```text
+~/.agent-resource-hog-watcher/logs/resource-hog-watcher.log
+~/.agent-resource-hog-watcher/logs/resource-hog-watcher.status.json
+```
+
+Optional tuning:
+
+```bash
+MAX_TIER=2 INTERVAL_SECONDS=2 ./install.sh install --yes
+```
+
+## Rollback
+
+```bash
+./install.sh unload --yes
+./install.sh uninstall --yes
+```
+
+`uninstall` archives the plist instead of deleting it.
+
+## Important Limits
+
+- This cannot save a machine if the kernel never schedules the watcher before the OOM event.
+- It does not add swap, purge caches, or tune kernel behavior.
+- It intentionally protects agent/runtime processes outside configured GUI app bundles.
+- Edit the target list before installing if these defaults do not match your workflow.
+
+## License
+
+MIT.

@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LABEL="ai.100yen.resource-hog-watcher"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="${SCRIPT_DIR}/agent-resource-hog-watcher.py"
+STATE_DIR="${HOME}/.agent-resource-hog-watcher"
+INSTALLED_SCRIPT="${STATE_DIR}/bin/agent-resource-hog-watcher.py"
+PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+LOG_DIR="${STATE_DIR}/logs"
+ARCHIVE_DIR="${STATE_DIR}/archive/launchagents"
+
+usage() {
+  cat <<USAGE
+Usage: $0 <command>
+
+Commands:
+  plist      Print the LaunchAgent plist to stdout.
+  install    Write and load the LaunchAgent. Live mutation; requires --yes.
+  unload     Unload the LaunchAgent but keep the plist. Live mutation; requires --yes.
+  uninstall  Unload and archive the plist. Live mutation; requires --yes.
+  status     Print plist/process/latest watcher status without launchctl.
+  logs       Tail watcher logs.
+
+Live mutation commands should be run only after explicit same-turn approval.
+Set MAX_TIER and INTERVAL_SECONDS to tune generated plist defaults.
+USAGE
+}
+
+cmd="${1:-}"
+ack="${2:-}"
+
+require_live_ack() {
+  if [[ "${ack}" != "--yes" && "${MEMORY_PRESSURE_BREAKER_APPROVED:-}" != "1" ]]; then
+    echo "Refusing live mutation without --yes or MEMORY_PRESSURE_BREAKER_APPROVED=1" >&2
+    echo "This writes/loads ${PLIST} and uses launchctl." >&2
+    exit 3
+  fi
+}
+
+case "${cmd}" in
+  plist)
+    if [[ -f "${INSTALLED_SCRIPT}" ]]; then
+      /usr/bin/python3 "${INSTALLED_SCRIPT}" --print-plist --interval "${INTERVAL_SECONDS:-2}" --max-tier "${MAX_TIER:-3}"
+    else
+      /usr/bin/python3 "${SCRIPT}" --print-plist --interval "${INTERVAL_SECONDS:-2}" --max-tier "${MAX_TIER:-3}"
+    fi
+    ;;
+  install)
+    require_live_ack
+    mkdir -p "${HOME}/Library/LaunchAgents" "${LOG_DIR}" "${STATE_DIR}/bin"
+    cp "${SCRIPT}" "${INSTALLED_SCRIPT}"
+    chmod 755 "${INSTALLED_SCRIPT}"
+    /usr/bin/python3 "${INSTALLED_SCRIPT}" --print-plist --interval "${INTERVAL_SECONDS:-2}" --max-tier "${MAX_TIER:-3}" > "${PLIST}"
+    /usr/bin/plutil -lint "${PLIST}"
+    /bin/launchctl unload "${PLIST}" >/dev/null 2>&1 || true
+    /bin/launchctl load "${PLIST}"
+    /bin/launchctl start "${LABEL}" || true
+    echo "Installed ${LABEL}"
+    ;;
+  unload)
+    require_live_ack
+    /bin/launchctl unload "${PLIST}" >/dev/null 2>&1 || true
+    echo "Unloaded ${LABEL}"
+    ;;
+  uninstall)
+    require_live_ack
+    /bin/launchctl unload "${PLIST}" >/dev/null 2>&1 || true
+    if [[ -f "${PLIST}" ]]; then
+      mkdir -p "${ARCHIVE_DIR}"
+      stamp="$(date +%Y%m%dT%H%M%S)"
+      mv "${PLIST}" "${ARCHIVE_DIR}/${LABEL}.${stamp}.plist"
+      echo "Archived plist to ${ARCHIVE_DIR}/${LABEL}.${stamp}.plist"
+    else
+      echo "No plist found at ${PLIST}"
+    fi
+    ;;
+  status)
+    if [[ -f "${PLIST}" ]]; then
+      echo "plist: ${PLIST}"
+    else
+      echo "plist: not installed"
+    fi
+    pgrep -fl "agent-resource-hog-watcher.py" || true
+    if [[ -f "${LOG_DIR}/resource-hog-watcher.status.json" ]]; then
+      cat "${LOG_DIR}/resource-hog-watcher.status.json"
+    fi
+    ;;
+  logs)
+    tail -n 80 "${LOG_DIR}/resource-hog-watcher.log" 2>/dev/null || true
+    tail -n 40 "${LOG_DIR}/resource-hog-watcher.stderr.log" 2>/dev/null || true
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
