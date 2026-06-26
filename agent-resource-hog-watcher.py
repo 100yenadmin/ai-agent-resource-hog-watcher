@@ -201,18 +201,19 @@ def classify_pressure(
     warn_samples: int,
 ) -> tuple[str | None, str, int, int]:
     critical_now = (
-        sample.pressure_value >= 2
-        or rates.swapouts_per_s >= 75
+        rates.swapouts_per_s >= 75
         or rates.pageouts_per_s >= 300
         or (rates.swapouts_per_s >= 25 and sample.free_pct <= 8)
-        or (rates.pageouts_per_s >= 100 and sample.free_pct <= 6)
+        or (rates.pageouts_per_s >= 150 and sample.free_pct <= 3)
     )
     warning_now = (
-        sample.pressure_value >= 1
-        or rates.swapouts_per_s >= 10
+        rates.swapouts_per_s >= 10
         or rates.pageouts_per_s >= 50
-        or (sample.free_pct <= 7 and sample.compressor_pct >= 20)
-        or sample.free_pct <= 4
+        or (
+            sample.free_pct <= 5
+            and sample.compressor_pct >= 20
+            and (rates.compressions_per_s >= 2000 or rates.decompressions_per_s >= 2000)
+        )
     )
 
     if critical_now:
@@ -431,6 +432,36 @@ def terminate_candidates(
     return {"dry_run": False, "planned": planned, "terminated": terminated, "killed": killed}
 
 
+def apply_bundle_cooldown(
+    candidates: list[ProcessInfo],
+    last_action_by_bundle_id: dict[str, float],
+    cooldown_seconds: float,
+    now: float,
+) -> list[ProcessInfo]:
+    if cooldown_seconds <= 0:
+        return candidates
+    selected: list[ProcessInfo] = []
+    for proc in candidates:
+        last_action = last_action_by_bundle_id.get(proc.bundle_id)
+        if last_action is not None and now - last_action < cooldown_seconds:
+            continue
+        selected.append(proc)
+    return selected
+
+
+def apply_min_bundle_rss(candidates: list[ProcessInfo], min_bundle_rss_mb: float) -> list[ProcessInfo]:
+    if min_bundle_rss_mb <= 0:
+        return candidates
+    rss_by_bundle: dict[str, int] = {}
+    for proc in candidates:
+        rss_by_bundle[proc.bundle_id] = rss_by_bundle.get(proc.bundle_id, 0) + proc.rss_kb
+    return [
+        proc
+        for proc in candidates
+        if (rss_by_bundle.get(proc.bundle_id, 0) / 1024) >= min_bundle_rss_mb
+    ]
+
+
 def sample_payload(sample: Sample, rates: Rates | None, severity: str | None, reason: str) -> dict:
     payload = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(sample.ts)),
@@ -481,6 +512,7 @@ def run_watcher(args: argparse.Namespace) -> int:
             "daemon": args.daemon,
             "interval": args.interval,
             "max_tier": args.max_tier,
+            "min_bundle_rss_mb": args.min_bundle_rss_mb,
         },
     )
 
@@ -489,6 +521,7 @@ def run_watcher(args: argparse.Namespace) -> int:
     critical_streak = 0
     recovery_streak = 0
     last_heartbeat = 0.0
+    last_action_by_bundle_id: dict[str, float] = {}
     loops_remaining = None if args.daemon else 1
 
     while loops_remaining is None or loops_remaining > 0:
@@ -523,8 +556,21 @@ def run_watcher(args: argparse.Namespace) -> int:
                 critical_streak,
                 args.lifeline_delay_samples,
             )
+            candidates = apply_bundle_cooldown(
+                candidates,
+                last_action_by_bundle_id,
+                args.bundle_cooldown_seconds,
+                time.time(),
+            )
+            candidates = apply_min_bundle_rss(candidates, args.min_bundle_rss_mb)
             if candidates:
                 action = terminate_candidates(candidates, effective_dry_run, args.grace_seconds, log_path, reason)
+                if not effective_dry_run:
+                    action_time = time.time()
+                    for planned in action.get("planned", []):
+                        bundle_id = planned.get("bundle_id")
+                        if bundle_id:
+                            last_action_by_bundle_id[str(bundle_id)] = action_time
             else:
                 log_event(log_path, "no_candidates", {"severity": severity, "reason": reason})
 
@@ -579,6 +625,10 @@ def launchd_plist(args: argparse.Namespace) -> str:
             str(args.interval),
             "--max-tier",
             str(args.max_tier),
+            "--bundle-cooldown-seconds",
+            str(args.bundle_cooldown_seconds),
+            "--min-bundle-rss-mb",
+            str(args.min_bundle_rss_mb),
         ],
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -613,11 +663,18 @@ Swapouts:                                  2000.
     assert severity == "critical"
     assert critical_streak == 1
 
-    cur2 = Sample(prev.ts + 2, 100000, 16384, 3000, 0, 0, 21000, 1000, 1000, 1000, 1000, 0, None)
+    cur2 = Sample(prev.ts + 2, 100000, 16384, 3000, 0, 0, 21000, 1000, 1000, 1100, 1000, 0, None)
     rates2 = rates_between(prev, cur2)
     severity2, _, warning_streak, _ = classify_pressure(cur2, rates2, 2, 0, 3)
     assert severity2 == "warning"
     assert warning_streak == 3
+
+    low_free_only = Sample(prev.ts + 2, 100000, 16384, 500, 0, 0, 17000, 1000, 1000, 1000, 1000, 9999, None)
+    low_free_rates = rates_between(prev, low_free_only)
+    severity3, _, warning_streak3, critical_streak3 = classify_pressure(low_free_only, low_free_rates, 0, 0, 3)
+    assert severity3 is None
+    assert warning_streak3 == 0
+    assert critical_streak3 == 0
 
     helper_path = (
         "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/"
@@ -651,9 +708,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=2,
         help="critical samples before tier-3 lifeline apps become candidates",
     )
-    parser.add_argument("--max-tier", type=int, default=3, choices=[1, 2, 3], help="highest target tier allowed")
+    parser.add_argument("--max-tier", type=int, default=2, choices=[1, 2, 3], help="highest target tier allowed")
     parser.add_argument("--grace-seconds", type=float, default=1.5, help="SIGTERM grace period before SIGKILL")
     parser.add_argument("--heartbeat-seconds", type=float, default=60.0, help="log heartbeat interval")
+    parser.add_argument(
+        "--bundle-cooldown-seconds",
+        type=float,
+        default=600.0,
+        help="suppress repeat actions against the same app bundle for this many seconds",
+    )
+    parser.add_argument(
+        "--min-bundle-rss-mb",
+        type=float,
+        default=512.0,
+        help="skip candidate app bundles below this total RSS; prevents killing small/non-hog instances",
+    )
     parser.add_argument("--log-file", default=str(DEFAULT_LOG), help="JSONL event log")
     parser.add_argument("--status-file", default=str(DEFAULT_STATUS), help="latest status JSON")
     parser.add_argument("--lock-file", default=str(DEFAULT_LOCK), help="singleton lock file")

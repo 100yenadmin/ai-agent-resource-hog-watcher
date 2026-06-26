@@ -24,7 +24,7 @@ This watcher adds that policy layer.
 | 2 | Discord, Lovable, evaOS Workbench |
 | 3 | Telegram, Messages |
 
-Tier 3 is delayed until repeated critical samples because messaging apps can be operational lifelines.
+Tier 3 is opt-in. Messaging apps can be operational lifelines, so the installer defaults to `MAX_TIER=2`.
 
 ## Trigger Model
 
@@ -35,7 +35,11 @@ Primary signals:
 - `vm_stat` swapout rate
 - compressor churn and free-page percentage as supporting context
 
-Low free memory alone is not a primary trigger. On macOS, low free memory can be normal.
+Low free memory alone is not a trigger. On macOS, low free memory can be normal. It only matters when paired with active pageout, swapout, or compressor churn.
+
+The watcher suppresses repeat actions against the same app bundle for 10 minutes by default. That prevents it from fighting you if you intentionally reopen an app after it was sacrificed once.
+
+It also skips candidate app bundles below 512MB total RSS by default. Closing a 170MB chat app is not an OOM strategy; it is collateral.
 
 ## Safety Model
 
@@ -93,6 +97,24 @@ Optional tuning:
 
 ```bash
 MAX_TIER=2 INTERVAL_SECONDS=2 ./install.sh install --yes
+```
+
+Allow tier-3 lifeline apps only if you really want that behavior:
+
+```bash
+MAX_TIER=3 ./install.sh install --yes
+```
+
+Change repeat-kill suppression:
+
+```bash
+BUNDLE_COOLDOWN_SECONDS=300 ./install.sh install --yes
+```
+
+Change the minimum app-bundle size required before termination:
+
+```bash
+MIN_BUNDLE_RSS_MB=1024 ./install.sh install --yes
 ```
 
 ## Rollback
