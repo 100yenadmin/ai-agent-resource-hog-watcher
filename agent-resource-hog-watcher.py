@@ -76,6 +76,7 @@ class Sample:
     total_pages: int
     page_size: int
     free_pages: int
+    inactive_pages: int
     speculative_pages: int
     purgeable_pages: int
     compressor_pages: int
@@ -89,6 +90,16 @@ class Sample:
     @property
     def free_pct(self) -> float:
         return ((self.free_pages + self.speculative_pages) / self.total_pages) * 100
+
+    @property
+    def reclaimable_pct(self) -> float:
+        reclaimable_pages = (
+            self.free_pages
+            + self.inactive_pages
+            + self.speculative_pages
+            + self.purgeable_pages
+        )
+        return (reclaimable_pages / self.total_pages) * 100
 
     @property
     def compressor_pct(self) -> float:
@@ -116,14 +127,17 @@ class ProcessInfo:
 
 
 def run_command(args: list[str], timeout: float = 3.0) -> str:
-    result = subprocess.run(
-        args,
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        result = subprocess.run(
+            args,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     if result.returncode != 0:
         return ""
     return result.stdout
@@ -170,6 +184,7 @@ def collect_sample() -> Sample:
         total_pages=total_pages,
         page_size=page_size,
         free_pages=values.get("pages_free", 0),
+        inactive_pages=values.get("pages_inactive", 0),
         speculative_pages=values.get("pages_speculative", 0),
         purgeable_pages=values.get("pages_purgeable", 0),
         compressor_pages=values.get("pages_occupied_by_compressor", 0),
@@ -203,17 +218,12 @@ def classify_pressure(
     critical_now = (
         rates.swapouts_per_s >= 75
         or rates.pageouts_per_s >= 300
-        or (rates.swapouts_per_s >= 25 and sample.free_pct <= 8)
-        or (rates.pageouts_per_s >= 150 and sample.free_pct <= 3)
+        or (rates.swapouts_per_s >= 25 and sample.reclaimable_pct <= 8)
+        or (rates.pageouts_per_s >= 150 and sample.reclaimable_pct <= 6)
     )
     warning_now = (
         rates.swapouts_per_s >= 10
         or rates.pageouts_per_s >= 50
-        or (
-            sample.free_pct <= 5
-            and sample.compressor_pct >= 20
-            and (rates.compressions_per_s >= 2000 or rates.decompressions_per_s >= 2000)
-        )
     )
 
     if critical_now:
@@ -232,7 +242,7 @@ def classify_pressure(
 def recovered(sample: Sample, rates: Rates) -> bool:
     return (
         sample.pressure_value == 0
-        and sample.free_pct >= 10
+        and sample.reclaimable_pct >= 10
         and rates.swapouts_per_s < 2
         and rates.pageouts_per_s < 5
     )
@@ -337,7 +347,9 @@ def select_candidates(
     max_tier: int,
     critical_streak: int,
     lifeline_delay_samples: int,
+    protected_bundle_ids: set[str] | None = None,
 ) -> list[ProcessInfo]:
+    protected_bundle_ids = protected_bundle_ids or set()
     if severity == "warning":
         selected_tiers = {1}
     else:
@@ -346,9 +358,51 @@ def select_candidates(
             highest_tier = max_tier
         selected_tiers = set(range(1, highest_tier + 1))
 
-    selected = [proc for proc in processes if proc.target.tier in selected_tiers]
+    selected = [
+        proc
+        for proc in processes
+        if proc.target.tier in selected_tiers and proc.bundle_id not in protected_bundle_ids
+    ]
     selected.sort(key=lambda proc: (proc.target.tier, -proc.rss_kb, proc.pid))
     return selected
+
+
+def canonical_app_candidates(processes: list[ProcessInfo]) -> list[ProcessInfo]:
+    by_bundle: dict[str, list[ProcessInfo]] = {}
+    for proc in processes:
+        by_bundle.setdefault(proc.bundle_root, []).append(proc)
+
+    canonical: list[ProcessInfo] = []
+    for group in by_bundle.values():
+        group_pids = {proc.pid for proc in group}
+        canonical.append(
+            min(
+                group,
+                key=lambda proc: (
+                    proc.ppid in group_pids,
+                    "/Contents/MacOS/" not in proc.executable_path,
+                    len(proc.executable_path),
+                    -proc.rss_kb,
+                    proc.pid,
+                ),
+            )
+        )
+    return canonical
+
+
+def frontmost_bundle_id() -> str | None:
+    output = run_command(
+        [
+            "/usr/bin/osascript",
+            "-e",
+            (
+                'tell application "System Events" to get bundle identifier of '
+                "first application process whose frontmost is true"
+            ),
+        ],
+        timeout=2.0,
+    ).strip()
+    return output or None
 
 
 def log_event(log_path: Path, event: str, payload: dict) -> None:
@@ -469,6 +523,7 @@ def sample_payload(sample: Sample, rates: Rates | None, severity: str | None, re
         "reason": reason,
         "pressure_value": sample.pressure_value,
         "free_pct_vm_stat": round(sample.free_pct, 2),
+        "reclaimable_pct_vm_stat": round(sample.reclaimable_pct, 2),
         "compressor_pct": round(sample.compressor_pct, 2),
         "swap_used_mb": sample.swap_used_mb,
     }
@@ -497,7 +552,7 @@ def acquire_lock(lock_path: Path):
 def run_watcher(args: argparse.Namespace) -> int:
     lock = acquire_lock(Path(args.lock_file))
     if lock is None:
-        print("memory-pressure-breaker already running", file=sys.stderr)
+        print("resource-hog-watcher already running", file=sys.stderr)
         return 0
 
     log_path = Path(args.log_file)
@@ -516,7 +571,15 @@ def run_watcher(args: argparse.Namespace) -> int:
         },
     )
 
-    previous = collect_sample()
+    while True:
+        try:
+            previous = collect_sample()
+            break
+        except Exception as exc:
+            log_event(log_path, "sample_error", {"phase": "initial", "error": str(exc)})
+            if not args.daemon:
+                return 1
+            time.sleep(args.interval)
     warning_streak = 0
     critical_streak = 0
     recovery_streak = 0
@@ -526,7 +589,11 @@ def run_watcher(args: argparse.Namespace) -> int:
 
     while loops_remaining is None or loops_remaining > 0:
         time.sleep(args.interval)
-        current = collect_sample()
+        try:
+            current = collect_sample()
+        except Exception as exc:
+            log_event(log_path, "sample_error", {"phase": "loop", "error": str(exc)})
+            continue
         rates = rates_between(previous, current)
         severity, reason, warning_streak, critical_streak = classify_pressure(
             current, rates, warning_streak, critical_streak, args.warn_samples
@@ -549,12 +616,18 @@ def run_watcher(args: argparse.Namespace) -> int:
         action: dict = {"planned": [], "terminated": [], "killed": [], "dry_run": effective_dry_run}
         if severity:
             processes = inventory_targets(args.max_tier)
+            protected_bundle_ids: set[str] = set()
+            if args.protect_frontmost:
+                current_frontmost = frontmost_bundle_id()
+                if current_frontmost:
+                    protected_bundle_ids.add(current_frontmost)
             candidates = select_candidates(
                 processes,
                 severity,
                 args.max_tier,
                 critical_streak,
                 args.lifeline_delay_samples,
+                protected_bundle_ids,
             )
             candidates = apply_bundle_cooldown(
                 candidates,
@@ -563,6 +636,7 @@ def run_watcher(args: argparse.Namespace) -> int:
                 time.time(),
             )
             candidates = apply_min_bundle_rss(candidates, args.min_bundle_rss_mb)
+            candidates = canonical_app_candidates(candidates)
             if candidates:
                 action = terminate_candidates(candidates, effective_dry_run, args.grace_seconds, log_path, reason)
                 if not effective_dry_run:
@@ -614,22 +688,29 @@ def print_inventory(args: argparse.Namespace) -> int:
 
 def launchd_plist(args: argparse.Namespace) -> str:
     program = os.path.abspath(__file__)
+    program_arguments = [
+        "/usr/bin/python3",
+        program,
+        "--daemon",
+        "--interval",
+        str(args.interval),
+        "--max-tier",
+        str(args.max_tier),
+        "--bundle-cooldown-seconds",
+        str(args.bundle_cooldown_seconds),
+        "--min-bundle-rss-mb",
+        str(args.min_bundle_rss_mb),
+    ]
+    if args.armed:
+        program_arguments.append("--armed")
+    else:
+        program_arguments.append("--dry-run")
+    if not args.protect_frontmost:
+        program_arguments.append("--no-protect-frontmost")
+
     plist = {
         "Label": LABEL,
-        "ProgramArguments": [
-            "/usr/bin/python3",
-            program,
-            "--daemon",
-            "--armed",
-            "--interval",
-            str(args.interval),
-            "--max-tier",
-            str(args.max_tier),
-            "--bundle-cooldown-seconds",
-            str(args.bundle_cooldown_seconds),
-            "--min-bundle-rss-mb",
-            str(args.min_bundle_rss_mb),
-        ],
+        "ProgramArguments": program_arguments,
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 10,
@@ -643,6 +724,7 @@ def launchd_plist(args: argparse.Namespace) -> str:
 def run_self_tests() -> int:
     vm_fixture = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                                  100.
+Pages inactive:                            5000.
 Pages speculative:                            50.
 Pages purgeable:                              10.
 Pages occupied by compressor:             20000.
@@ -656,25 +738,47 @@ Swapouts:                                  2000.
     assert values["pages_free"] == 100
     assert values["pages_occupied_by_compressor"] == 20000
 
-    prev = Sample(time.time(), 100000, 16384, 10000, 0, 0, 10000, 1000, 1000, 1000, 1000, 0, None)
-    cur = Sample(prev.ts + 2, 100000, 16384, 9000, 0, 0, 10000, 1000, 1000, 1700, 1000, 0, None)
+    prev = Sample(time.time(), 100000, 16384, 10000, 0, 0, 0, 10000, 1000, 1000, 1000, 1000, 0, None)
+    cur = Sample(prev.ts + 2, 100000, 16384, 9000, 0, 0, 0, 10000, 1000, 1000, 1700, 1000, 0, None)
     rates = rates_between(prev, cur)
     severity, _, _, critical_streak = classify_pressure(cur, rates, 0, 0, 3)
     assert severity == "critical"
     assert critical_streak == 1
 
-    cur2 = Sample(prev.ts + 2, 100000, 16384, 3000, 0, 0, 21000, 1000, 1000, 1100, 1000, 0, None)
+    cur2 = Sample(prev.ts + 2, 100000, 16384, 3000, 0, 0, 0, 21000, 1000, 1000, 1100, 1000, 0, None)
     rates2 = rates_between(prev, cur2)
     severity2, _, warning_streak, _ = classify_pressure(cur2, rates2, 2, 0, 3)
     assert severity2 == "warning"
     assert warning_streak == 3
 
-    low_free_only = Sample(prev.ts + 2, 100000, 16384, 500, 0, 0, 17000, 1000, 1000, 1000, 1000, 9999, None)
-    low_free_rates = rates_between(prev, low_free_only)
-    severity3, _, warning_streak3, critical_streak3 = classify_pressure(low_free_only, low_free_rates, 0, 0, 3)
+    compressor_churn_only = Sample(
+        prev.ts + 2,
+        100000,
+        16384,
+        500,
+        20000,
+        0,
+        0,
+        17000,
+        5000,
+        5000,
+        1000,
+        1000,
+        9999,
+        None,
+    )
+    low_free_rates = rates_between(prev, compressor_churn_only)
+    severity3, _, warning_streak3, critical_streak3 = classify_pressure(compressor_churn_only, low_free_rates, 0, 0, 3)
     assert severity3 is None
     assert warning_streak3 == 0
     assert critical_streak3 == 0
+
+    low_free_only = Sample(prev.ts + 2, 100000, 16384, 500, 20000, 0, 0, 17000, 1000, 1000, 1000, 1000, 9999, None)
+    low_free_rates = rates_between(prev, low_free_only)
+    severity4, _, warning_streak4, critical_streak4 = classify_pressure(low_free_only, low_free_rates, 0, 0, 3)
+    assert severity4 is None
+    assert warning_streak4 == 0
+    assert critical_streak4 == 0
 
     helper_path = (
         "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/"
@@ -722,6 +826,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=512.0,
         help="skip candidate app bundles below this total RSS; prevents killing small/non-hog instances",
+    )
+    parser.add_argument(
+        "--no-protect-frontmost",
+        action="store_false",
+        dest="protect_frontmost",
+        help="allow the frontmost app to be selected as a pressure candidate",
     )
     parser.add_argument("--log-file", default=str(DEFAULT_LOG), help="JSONL event log")
     parser.add_argument("--status-file", default=str(DEFAULT_STATUS), help="latest status JSON")

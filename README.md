@@ -33,13 +33,14 @@ Primary signals:
 - `vm.memory_pressure`
 - `vm_stat` pageout rate
 - `vm_stat` swapout rate
-- compressor churn and free-page percentage as supporting context
+- compressor, free-page, and reclaimable-page percentages as supporting context
 
-Low free memory alone is not a trigger. On macOS, low free memory can be normal. It only matters when paired with active pageout, swapout, or compressor churn.
+Low free pages and compressor churn alone are not triggers. On macOS, low free pages can be normal when inactive/file-backed memory is reclaimable. Termination requires real pageout or swapout pressure; reclaimable memory only affects severity.
 
 The watcher suppresses repeat actions against the same app bundle for 10 minutes by default. That prevents it from fighting you if you intentionally reopen an app after it was sacrificed once.
 
 It also skips candidate app bundles below 512MB total RSS by default. Closing a 170MB chat app is not an OOM strategy; it is collateral.
+The current frontmost app is protected by default.
 
 ## Safety Model
 
@@ -51,6 +52,8 @@ The watcher:
 - requires exact `CFBundleIdentifier` match
 - revalidates the PID before hard kill
 - skips protected paths such as `.openclaw`, Codex, Terminal, iTerm, VS Code, Claude, and ChatGPT
+- protects the frontmost app by default
+- de-duplicates helper processes to one canonical app-level candidate per bundle
 - avoids substring matching, `pkill`, and `killall`
 
 ## Verify
@@ -72,7 +75,7 @@ The forced trigger is for proof. Use it with `--dry-run` unless you intentionall
 ./install.sh status
 ```
 
-The generated LaunchAgent runs armed:
+The generated LaunchAgent runs observe-only by default:
 
 ```text
 ~/Library/LaunchAgents/ai.100yen.resource-hog-watcher.plist
@@ -97,6 +100,12 @@ Optional tuning:
 
 ```bash
 MAX_TIER=2 INTERVAL_SECONDS=2 ./install.sh install --yes
+```
+
+Arm live termination only after observing dry-run output and confirming the thresholds are right:
+
+```bash
+ARMED=1 MAX_TIER=1 INTERVAL_SECONDS=2 ./install.sh install --yes
 ```
 
 Allow tier-3 lifeline apps only if you really want that behavior:

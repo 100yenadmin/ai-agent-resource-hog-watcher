@@ -23,6 +23,8 @@ Commands:
   logs       Tail watcher logs.
 
 Live mutation commands should be run only after explicit same-turn approval.
+Generated LaunchAgents default to dry-run/observe mode. Set ARMED=1 only when
+you intentionally want live termination behavior.
 Set MAX_TIER, INTERVAL_SECONDS, BUNDLE_COOLDOWN_SECONDS, and MIN_BUNDLE_RSS_MB to tune generated plist defaults.
 USAGE
 }
@@ -38,16 +40,33 @@ require_live_ack() {
   fi
 }
 
+print_plist() {
+  local script_path="${1}"
+  local args=(
+    --print-plist
+    --interval "${INTERVAL_SECONDS:-2}"
+    --max-tier "${MAX_TIER:-2}"
+    --bundle-cooldown-seconds "${BUNDLE_COOLDOWN_SECONDS:-600}"
+    --min-bundle-rss-mb "${MIN_BUNDLE_RSS_MB:-512}"
+  )
+  if [[ "${ARMED:-0}" == "1" ]]; then
+    args+=(--armed)
+  else
+    args+=(--dry-run)
+  fi
+  /usr/bin/python3 "${script_path}" "${args[@]}"
+}
+
 case "${cmd}" in
   plist)
-    /usr/bin/python3 "${SCRIPT}" --print-plist --interval "${INTERVAL_SECONDS:-2}" --max-tier "${MAX_TIER:-2}" --bundle-cooldown-seconds "${BUNDLE_COOLDOWN_SECONDS:-600}" --min-bundle-rss-mb "${MIN_BUNDLE_RSS_MB:-512}"
+    print_plist "${SCRIPT}"
     ;;
   install)
     require_live_ack
     mkdir -p "${HOME}/Library/LaunchAgents" "${LOG_DIR}" "${STATE_DIR}/bin"
     cp "${SCRIPT}" "${INSTALLED_SCRIPT}"
     chmod 755 "${INSTALLED_SCRIPT}"
-    /usr/bin/python3 "${INSTALLED_SCRIPT}" --print-plist --interval "${INTERVAL_SECONDS:-2}" --max-tier "${MAX_TIER:-2}" --bundle-cooldown-seconds "${BUNDLE_COOLDOWN_SECONDS:-600}" --min-bundle-rss-mb "${MIN_BUNDLE_RSS_MB:-512}" > "${PLIST}"
+    print_plist "${INSTALLED_SCRIPT}" > "${PLIST}"
     /usr/bin/plutil -lint "${PLIST}"
     /bin/launchctl unload "${PLIST}" >/dev/null 2>&1 || true
     /bin/launchctl load "${PLIST}"
